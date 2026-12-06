@@ -8,12 +8,16 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const mongoose = require('mongoose');
+const baileysLib = require('@crysnovax/baileys');
+const { Browsers, fetchLatestBaileysVersion } = baileysLib;
+
+try { require('dotenv').config(); } catch (_) {}
 
 const app = express();
 app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
-const MONGO_URL = "mongodb+srv://propertyncn113_db_user:200939nimuthu@cluster0.zngzztb.mongodb.net/nova-md?retryWrites=true&w=majority&appName=Cluster0";
+const MONGO_URL = process.env.MONGO_URL || process.env.MONGODB_URI || "mongodb+srv://propertyncn113_db_user:200939nimuthu@cluster0.zngzztb.mongodb.net/nova-md?retryWrites=true&w=majority&appName=Cluster0";
 if (!MONGO_URL) {
     console.error('❌ MONGO_URL environment variable is required!');
     process.exit(1);
@@ -56,6 +60,100 @@ SessionKeyStoreSchema.index({ number: 1, category: 1, keyId: 1 }, { unique: true
 const SessionKeyStore = mongoose.model('SessionKeyStore', SessionKeyStoreSchema);
 
 // ============================================================
+// WHATSAPP VERSION / BROWSER HELPERS
+// (WhatsApp rejects clients that report an outdated web version -> pair code fails)
+// ============================================================
+let waVersion = null;
+let waVersionCheckedAt = 0;
+const WA_VERSION_URL = 'https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/src/Defaults/baileys-version.json';
+
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+async function ensureWaVersion() {
+    const age = Date.now() - waVersionCheckedAt;
+    if (waVersion && age < 6 * 60 * 60 * 1000) return waVersion;
+    if (!waVersion && age < 60 * 1000) return waVersion; // don't hammer when lookup keeps failing
+    waVersionCheckedAt = Date.now();
+
+    try {
+        if (typeof fetchLatestBaileysVersion === 'function') {
+            const result = await fetchLatestBaileysVersion();
+            if (result && Array.isArray(result.version) && result.isLatest !== false) {
+                waVersion = result.version;
+                console.log(`[WA Version] Using ${waVersion.join('.')} (from baileys)`);
+                return waVersion;
+            }
+        }
+    } catch (err) {
+        console.warn('[WA Version] fetchLatestBaileysVersion failed:', err.message);
+    }
+
+    try {
+        const resp = await fetch(WA_VERSION_URL, { signal: AbortSignal.timeout(8000) });
+        if (resp.ok) {
+            const json = await resp.json();
+            if (Array.isArray(json.version) && json.version.length === 3) {
+                waVersion = json.version;
+                console.log(`[WA Version] Using ${waVersion.join('.')} (from GitHub)`);
+                return waVersion;
+            }
+        }
+    } catch (err) {
+        console.warn('[WA Version] GitHub version lookup failed:', err.message);
+    }
+
+    console.warn('[WA Version] Could not fetch latest version, using library default');
+    return waVersion;
+}
+
+function buildBrowser() {
+    try {
+        if (Browsers && typeof Browsers.ubuntu === 'function') return Browsers.ubuntu('Chrome');
+    } catch (_) {}
+    return ['Ubuntu', 'Chrome', '22.04.4'];
+}
+
+function closeSocketsForNumber(number) {
+    const n = String(number).replace(/[^0-9]/g, '');
+    if (!n) return;
+    for (const key of Object.keys(activeSockets)) {
+        if (key.startsWith(`${n}_`)) {
+            try { activeSockets[key].end(undefined); } catch (_) {}
+            delete activeSockets[key];
+        }
+    }
+}
+
+// Remove EVERYTHING stored for a number (creds_<number> doc, Session doc, key store, local folder).
+// A stale `creds_<number>` doc with me.id makes creds.registered=true, and then
+// requestPairingCode is never called -> "pair code enne ne".
+const mirrorTimers = {};
+async function wipeAuthState(number) {
+    const n = String(number || '').replace(/[^0-9]/g, '');
+    if (!n) return;
+    if (mirrorTimers[n]) {
+        clearTimeout(mirrorTimers[n]);
+        delete mirrorTimers[n];
+    }
+    try {
+        const client = await getMongoClient();
+        await client.db(DB_NAME).collection('sessions').deleteMany({ sessionId: `creds_${n}` });
+    } catch (err) {
+        console.error(`[Wipe] Failed to remove creds_${n}:`, err.message);
+    }
+    await deleteSession(n);
+}
+
+// Mirror creds into the Session model without blocking Signal key writes.
+function scheduleSessionMirror(number, creds) {
+    if (mirrorTimers[number]) clearTimeout(mirrorTimers[number]);
+    mirrorTimers[number] = setTimeout(() => {
+        delete mirrorTimers[number];
+        saveSession(number, creds, null, true).catch(() => {});
+    }, 3000);
+}
+
+// ============================================================
 // BAD MAC HANDLING FUNCTIONS
 // ============================================================
 async function handleBadMACError(sock, sessionId, phoneNumber) {
@@ -92,7 +190,7 @@ async function forceSessionReset(phoneNumber) {
         delete activeSockets[socketKey];
     }
     
-    await deleteSession(sanitizedNumber);
+    await wipeAuthState(sanitizedNumber);
     delete sessionRecoveryAttempts[sanitizedNumber];
     console.log(`[Reset] Session ${sanitizedNumber} has been reset. User needs to re-scan QR code.`);
 }
@@ -247,8 +345,8 @@ function fixCredsBuffers(obj) {
 // ⭐ NEW: Immediate Session Save Function
 // ============================================================
 async function saveSessionImmediately(phoneNumber, creds, sessionId, usersCollection) {
+    const sanitizedNumber = String(phoneNumber).replace(/[^0-9]/g, '');
     try {
-        const sanitizedNumber = phoneNumber.replace(/[^0-9]/g, '');
         
         // Save credentials to session collection
         await saveSession(sanitizedNumber, creds, null, true);
@@ -276,8 +374,7 @@ async function saveSession(number, creds, lid = null, force = false) {
             return;
         }
 
-        // Add small delay for stability
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        if (!force) await new Promise(resolve => setTimeout(resolve, 2000));
 
         if (!force && sanitizedNumber) {
             const timerKey = `save_${sanitizedNumber}`;
@@ -416,7 +513,7 @@ async function useMongoDBAuthState(collection, sessionId, phoneNumber = null) {
 
             if (cleanData.creds?.me?.id) {
                 const num = cleanData.creds.me.id.split(':')[0].replace(/[^0-9]/g, '');
-                await saveSession(num, cleanData.creds, null, true);
+                scheduleSessionMirror(num, cleanData.creds);
             }
         } catch (error) {
             console.error(`[${stateKey}] Write Error:`, error.message);
@@ -542,7 +639,8 @@ function createWhatsAppSocket(auth, sessionId) {
         auth: auth,
         printQRInTerminal: false,
         logger: P({ level: 'silent' }),
-        browser: ['Mac OS', 'Safari', ''],
+        browser: buildBrowser(),
+        ...(waVersion ? { version: waVersion } : {}),
         patchMessageBeforeSending: (message) => {
             const requiresPatch = !!( 
                 message.buttonsMessage ||
@@ -714,6 +812,7 @@ async function reconnectSocket(sessionId, collection, usersCollection, phoneNumb
         const usersColl = usersCollection || db.collection('users');
 
         const { state, saveCreds } = await useMongoDBAuthState(sessionsCollection, sessionId, phoneNumber);
+        await ensureWaVersion();
         const sock = createWhatsAppSocket(state, sessionId);
         
         sock.ev.on('creds.update', saveCreds);
@@ -739,14 +838,14 @@ async function reconnectSocket(sessionId, collection, usersCollection, phoneNumb
             
             if (connection === 'close') {
                 const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
-                const connectedNumber = sock.user?.id ? sock.user.id.split(':')[0] : 'Unknown';
+                const connectedNumber = sock.user?.id ? sock.user.id.split(':')[0] : (phoneNumber || 'Unknown');
                 const socketKey = `${connectedNumber}_${sessionId}`;
                 
                 if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
                     console.log(`[${sessionId}] Logged out, removing session...`);
                     await sessionsCollection.deleteMany({ sessionId: { $regex: `^${sessionId}` } });
                     await removeUserFromDatabase(usersColl, connectedNumber);
-                    await deleteSession(connectedNumber);
+                    await wipeAuthState(connectedNumber);
                     delete activeSockets[socketKey];
                 } else if (statusCode === DisconnectReason.restartRequired || 
                           statusCode === 515) {
@@ -797,6 +896,7 @@ app.get('/qr', async (req, res) => {
         const usersCollection = db.collection('users');
 
         const { state, saveCreds } = await useMongoDBAuthState(collection, sessionId, null);
+        await ensureWaVersion();
         const sock = createWhatsAppSocket(state, sessionId);
 
         sock.ev.on('creds.update', saveCreds);
@@ -861,7 +961,7 @@ app.get('/qr', async (req, res) => {
                     console.log(`[${sessionId}] Logged out, removing session...`);
                     await collection.deleteMany({ sessionId: { $regex: `^${sessionId}` } });
                     await removeUserFromDatabase(usersCollection, phoneNumber);
-                    await deleteSession(phoneNumber);
+                    await wipeAuthState(phoneNumber);
                     delete activeSockets[socketKey];
                 } else if (statusCode === DisconnectReason.restartRequired || 
                           statusCode === 515) {
@@ -895,16 +995,32 @@ app.get('/qr', async (req, res) => {
 });
 
 // ============================================================
-// PAIR ENDPOINT
+// PAIR ENDPOINT   GET /pair?number=947xxxxxxxx   or   POST /pair {"number": "947..."}
 // ============================================================
-app.get('/pair', async (req, res) => {
-    const phoneNumber = req.query.number;
-    if (!phoneNumber) {
+async function pairHandler(req, res) {
+    const rawNumber = req.query.number || req.query.phoneNumber || req.body?.number || req.body?.phoneNumber;
+    if (!rawNumber) {
         return res.status(400).json({ error: 'Phone number is required! Example: /pair?number=94718860945' });
     }
 
+    const cleanNumber = String(rawNumber).replace(/[^0-9]/g, '');
+    if (cleanNumber.length < 8 || cleanNumber.length > 15) {
+        return res.status(400).json({ error: 'Invalid phone number. Use full international format without + (example: 94718860945).' });
+    }
+
     const sessionId = generateSessionId();
-    console.log(`[${sessionId}] New pairing request for number: ${phoneNumber}`);
+    console.log(`[${sessionId}] New pairing request for number: ${cleanNumber}`);
+
+    let responded = false;
+    const respond = (statusCode, body) => {
+        if (responded || res.headersSent) return;
+        responded = true;
+        res.status(statusCode).json(body);
+    };
+
+    let overallTimeout = null;
+    let sock = null;
+    const socketKey = `${cleanNumber}_${sessionId}`;
 
     try {
         const client = await getMongoClient();
@@ -912,95 +1028,139 @@ app.get('/pair', async (req, res) => {
         const collection = db.collection('sessions');
         const usersCollection = db.collection('users');
 
-        const existing = await checkExistingUserSession(usersCollection, phoneNumber);
+        // Stop any earlier attempt / live socket for this number
+        closeSocketsForNumber(cleanNumber);
+
+        const existing = await checkExistingUserSession(usersCollection, cleanNumber);
         if (existing.exists) {
-            console.log(`[${phoneNumber}] User already has a session, disconnecting old one...`);
-            await disconnectExistingSession(usersCollection, phoneNumber, null);
+            console.log(`[${cleanNumber}] User already has a session, disconnecting old one...`);
+            await disconnectExistingSession(usersCollection, cleanNumber, null);
         }
 
-        const { state, saveCreds } = await useMongoDBAuthState(collection, sessionId, phoneNumber);
-        const sock = createWhatsAppSocket(state, sessionId);
+        // Always start from a clean identity when a new pair code is requested
+        await wipeAuthState(cleanNumber);
 
+        const { state, saveCreds } = await useMongoDBAuthState(collection, sessionId, cleanNumber);
+        await ensureWaVersion();
+        sock = createWhatsAppSocket(state, sessionId);
         sock.ev.on('creds.update', saveCreds);
+        activeSockets[socketKey] = sock;
 
-        let pairingSent = false;
-        let pairingTimeout = setTimeout(() => {
-            if (!res.headersSent && !pairingSent) {
+        overallTimeout = setTimeout(() => {
+            if (!responded) {
                 console.log(`[${sessionId}] Pairing code timeout`);
-                res.status(408).json({ error: 'Pairing code timeout', sessionId });
+                respond(408, { error: 'Pairing code timeout', sessionId });
+                try { sock.end(undefined); } catch (_) {}
+                delete activeSockets[socketKey];
             }
-        }, 30000);
+        }, 60000);
 
-        setTimeout(async () => {
-            if (!sock.authState.creds.registered && !pairingSent) {
-                pairingSent = true;
-                clearTimeout(pairingTimeout);
+        let codeRequested = false;
+        const requestCode = async () => {
+            if (codeRequested || responded) return;
+            codeRequested = true;
+
+            if (state.creds.registered) {
+                clearTimeout(overallTimeout);
+                return respond(409, { error: 'This number is already linked. Remove the device in WhatsApp > Linked Devices and try again.' });
+            }
+
+            let lastErr;
+            for (let attempt = 1; attempt <= 3 && !responded; attempt++) {
                 try {
-                    const cleanNumber = phoneNumber.replace(/[^0-9]/g, '');
+                    await delay(attempt === 1 ? 1000 : 2500);
+                    if (responded) return;
                     const code = await sock.requestPairingCode(cleanNumber);
                     console.log(`[${sessionId}] Pairing code generated for ${cleanNumber}`);
-                    
-                    if (!res.headersSent) {
-                        res.json({ 
-                            status: 'success', 
-                            sessionId, 
-                            phone_number: cleanNumber, 
-                            pairing_code: code
-                        });
-                    }
+                    clearTimeout(overallTimeout);
+
+                    // Free the socket if the code is never used
+                    setTimeout(async () => {
+                        if (!state.creds.me && activeSockets[socketKey] === sock) {
+                            console.log(`[${sessionId}] Pairing code expired unused, cleaning up`);
+                            try { sock.end(undefined); } catch (_) {}
+                            delete activeSockets[socketKey];
+                            await wipeAuthState(cleanNumber);
+                        }
+                    }, 5 * 60 * 1000);
+
+                    return respond(200, {
+                        status: 'success',
+                        success: true,
+                        sessionId,
+                        phone_number: cleanNumber,
+                        number: cleanNumber,
+                        pairing_code: code,
+                        pairingCode: code,
+                        code
+                    });
                 } catch (err) {
-                    console.error(`[${sessionId}] Failed to generate pairing code:`, err.message);
-                    if (!res.headersSent) {
-                        res.status(500).json({ error: 'Failed to generate pairing code', details: err.message });
-                    }
+                    lastErr = err;
+                    console.error(`[${sessionId}] requestPairingCode attempt ${attempt} failed:`, err.message);
                 }
             }
-        }, 3000);
+            clearTimeout(overallTimeout);
+            respond(500, { error: 'Failed to generate pairing code', details: lastErr?.message });
+        };
+
+        // Fallback in case the handshake event never arrives
+        setTimeout(requestCode, 8000);
 
         sock.ev.on('connection.update', async (update) => {
-            const { connection, lastDisconnect } = update;
-            
+            const { connection, lastDisconnect, qr } = update;
+
+            // A 'qr' event means the WhatsApp handshake is done and the server is
+            // ready to accept a pairing request. This is the reliable moment to ask.
+            if (qr) requestCode();
+
             if (connection === 'open') {
-                const connectedNumber = sock.user?.id ? sock.user.id.split(':')[0] : sessionId;
+                const connectedNumber = sock.user?.id ? sock.user.id.split(':')[0] : cleanNumber;
                 console.log(`[${connectedNumber}] ✅ Connected via Pairing Code! Session: ${sessionId}`);
-                
-                // ⭐ IMMEDIATELY SAVE SESSION TO DATABASE WITH DELAY
+
                 await saveSessionImmediately(connectedNumber, state.creds, sessionId, usersCollection);
-                
-                // Add delay before sending success message
                 await new Promise(resolve => setTimeout(resolve, 3000));
-                
                 await sendSuccessMessage(sock, `${connectedNumber}@s.whatsapp.net`);
-                
+
                 try {
                     await sock.sendPresenceUpdate('available');
                 } catch (err) {}
-                
+
                 console.log(`[${connectedNumber}] Session saved and connection kept alive`);
             }
 
             if (connection === 'close') {
                 const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
-                const phoneNumber = sock.user?.id ? sock.user.id.split(':')[0] : 'Unknown';
-                const socketKey = `${phoneNumber}_${sessionId}`;
-                
+                const connectedNumber = sock.user?.id ? sock.user.id.split(':')[0] : cleanNumber;
+
                 console.log(`[${sessionId}] Connection closed with status: ${statusCode}`);
-                
+
+                // Closed before we could hand out a code -> tell the caller why, immediately
+                if (!responded && statusCode !== 515 && statusCode !== DisconnectReason.restartRequired) {
+                    clearTimeout(overallTimeout);
+                    let hint = 'WhatsApp closed the connection before a pairing code was generated. Try again in a moment.';
+                    if (statusCode === 405 || statusCode === 426) {
+                        hint = 'WhatsApp rejected this client version. Update the library: npm i @crysnovax/baileys@latest, then redeploy.';
+                    }
+                    respond(500, { error: hint, statusCode, sessionId });
+                }
+
                 if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
                     console.log(`[${sessionId}] Logged out, removing session...`);
                     await collection.deleteMany({ sessionId: { $regex: `^${sessionId}` } });
-                    await removeUserFromDatabase(usersCollection, phoneNumber);
-                    await deleteSession(phoneNumber);
+                    await removeUserFromDatabase(usersCollection, connectedNumber);
+                    await wipeAuthState(connectedNumber);
+                    if (connectedNumber !== cleanNumber) await wipeAuthState(cleanNumber);
                     delete activeSockets[socketKey];
-                } else if (statusCode === DisconnectReason.restartRequired || 
-                          statusCode === 515) {
+                } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+                    // Normal right after the user enters the code: reconnect with the saved creds
                     console.log(`[${sessionId}] Status 515: Restart required, reconnecting in 3 seconds...`);
                     delete activeSockets[socketKey];
                     setTimeout(() => {
-                        reconnectSocket(sessionId, collection, usersCollection, phoneNumber);
+                        reconnectSocket(sessionId, collection, usersCollection, cleanNumber);
                     }, 3000);
                 } else {
                     console.log(`[${sessionId}] Connection closed normally`);
+                    delete activeSockets[socketKey];
                 }
             }
         });
@@ -1008,20 +1168,20 @@ app.get('/pair', async (req, res) => {
         sock.ev.on('error', (error) => {
             console.error(`[${sessionId}] Socket error:`, error.message);
             if (error.message && error.message.includes('Bad MAC')) {
-                const phoneNumber = sock.user?.id ? sock.user.id.split(':')[0] : 'Unknown';
-                handleBadMACError(sock, sessionId, phoneNumber);
+                handleBadMACError(sock, sessionId, cleanNumber);
             }
         });
 
-        const socketKey = `${phoneNumber}_${sessionId}`;
-        activeSockets[socketKey] = sock;
         console.log(`[${sessionId}] Socket initialized successfully`);
 
     } catch (error) {
         console.error(`[${sessionId}] Error in /pair:`, error.message);
-        if (!res.headersSent) res.status(500).json({ error: error.message });
+        if (overallTimeout) clearTimeout(overallTimeout);
+        respond(500, { error: error.message });
     }
-});
+}
+
+app.all('/pair', pairHandler);
 
 // ============================================================
 // CHECK USER ENDPOINT
