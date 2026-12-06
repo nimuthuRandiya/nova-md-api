@@ -1,6 +1,26 @@
 const express = require('express');
 const { MongoClient } = require('mongodb');
-const { default: makeWASocket, DisconnectReason, useMultiFileAuthState, makeCacheableSignalKeyStore, BufferJSON } = require('@crysnovax/baileys');
+// Original Baileys (@whiskeysockets/baileys). Loaded with dynamic import() so it works
+// whether the installed version is CommonJS (6.x) or ESM-only (7.x).
+let makeWASocket, DisconnectReason, BufferJSON, Browsers, fetchLatestBaileysVersion, initAuthCreds;
+let baileysLoading = null;
+function loadBaileys() {
+    if (!baileysLoading) {
+        baileysLoading = import('@whiskeysockets/baileys').then((mod) => {
+            const lib = (mod.default && typeof mod.default === 'object') ? mod.default : mod;
+            makeWASocket = typeof lib.default === 'function' ? lib.default : (lib.makeWASocket || mod.makeWASocket);
+            DisconnectReason = lib.DisconnectReason || mod.DisconnectReason;
+            BufferJSON = lib.BufferJSON || mod.BufferJSON;
+            Browsers = lib.Browsers || mod.Browsers;
+            fetchLatestBaileysVersion = lib.fetchLatestBaileysVersion || mod.fetchLatestBaileysVersion;
+            initAuthCreds = lib.initAuthCreds || mod.initAuthCreds;
+            if (typeof makeWASocket !== 'function') throw new Error('Could not load makeWASocket from @whiskeysockets/baileys');
+            console.log('✅ Baileys loaded (@whiskeysockets/baileys)');
+        });
+        baileysLoading.catch((err) => { console.error('❌ Failed to load Baileys:', err.message); baileysLoading = null; });
+    }
+    return baileysLoading;
+}
 const { Boom } = require('@hapi/boom');
 const qrcode = require('qrcode');
 const P = require('pino');
@@ -8,8 +28,6 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const mongoose = require('mongoose');
-const baileysLib = require('@crysnovax/baileys');
-const { Browsers, fetchLatestBaileysVersion } = baileysLib;
 
 try { require('dotenv').config(); } catch (_) {}
 
@@ -70,6 +88,7 @@ const WA_VERSION_URL = 'https://raw.githubusercontent.com/WhiskeySockets/Baileys
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 async function ensureWaVersion() {
+    await loadBaileys();
     const age = Date.now() - waVersionCheckedAt;
     if (waVersion && age < 6 * 60 * 60 * 1000) return waVersion;
     if (!waVersion && age < 60 * 1000) return waVersion; // don't hammer when lookup keeps failing
@@ -489,6 +508,7 @@ async function deleteSession(number) {
 // useMongoDBAuthState - Stable key by phone number
 // ============================================================
 async function useMongoDBAuthState(collection, sessionId, phoneNumber = null) {
+    await loadBaileys();
     const stateKey = phoneNumber
         ? `creds_${phoneNumber.replace(/[^0-9]/g, '')}`
         : `${sessionId}_creds`;
@@ -554,7 +574,6 @@ async function useMongoDBAuthState(collection, sessionId, phoneNumber = null) {
     }
 
     if (!sessionData || !sessionData.creds) {
-        const { initAuthCreds } = await import('@crysnovax/baileys');
         sessionData = { 
             creds: initAuthCreds(), 
             keys: {}, 
@@ -1139,7 +1158,7 @@ async function pairHandler(req, res) {
                     clearTimeout(overallTimeout);
                     let hint = 'WhatsApp closed the connection before a pairing code was generated. Try again in a moment.';
                     if (statusCode === 405 || statusCode === 426) {
-                        hint = 'WhatsApp rejected this client version. Update the library: npm i @crysnovax/baileys@latest, then redeploy.';
+                        hint = 'WhatsApp rejected this client version. Update the library: npm i @whiskeysockets/baileys@latest, then redeploy.';
                     }
                     respond(500, { error: hint, statusCode, sessionId });
                 }
@@ -1278,6 +1297,8 @@ async function cleanupAndRestart() {
         process.exit(0);
     }, 2000);
 }
+
+loadBaileys().catch(() => {});
 
 // Initialize MongoDB connection
 console.log('Initializing MongoDB connection...');
