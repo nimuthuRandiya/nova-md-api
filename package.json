@@ -7,7 +7,8 @@
     "start": "node index.js"
   },
   "dependencies": {
-    "@crysnovax/baileys": "^2.7.10",
+    "@hapi/boom": "^10.0.1",
+    "@whiskeysockets/baileys": "latest",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "mongodb": "^6.5.0",
